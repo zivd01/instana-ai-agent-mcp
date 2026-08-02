@@ -1,0 +1,103 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# remediation-mcp/.dockerignore
+#
+# Prevents the following from being sent to the Docker build context:
+#   · Python virtual environments and cache files (large, unnecessary)
+#   · Editor and OS artefacts
+#   · Test fixtures and local dev configs
+#   · Git history (can contain historical secrets in commits)
+#   · Documentation (not needed in the container image)
+#
+# Result: faster builds, smaller context transfer, no accidental secret leakage
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Python artefacts ──────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments — never copy into the image
+.venv/
+venv/
+env/
+ENV/
+.env
+*.env
+
+# Package build artefacts
+dist/
+build/
+*.egg-info/
+*.egg
+.eggs/
+
+# Test and coverage
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.tox/
+.nox/
+
+# Type checking
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pytype/
+
+# ── Development and OS artefacts ──────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# ── Editor configs ────────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.sublime-project
+*.sublime-workspace
+
+# ── Git ───────────────────────────────────────────────────────────────────────
+.git/
+.gitignore
+.gitattributes
+
+# ── CI / CD configs ───────────────────────────────────────────────────────────
+.github/
+.gitlab-ci.yml
+.circleci/
+Jenkinsfile
+
+# ── Documentation ─────────────────────────────────────────────────────────────
+README.md
+CHANGELOG.md
+CONTRIBUTING.md
+LICENSE
+docs/
+
+# ── Kubernetes and local infra configs ───────────────────────────────────────
+# These are deployment artefacts — not needed inside the image
+k8s-manifest.yaml
+docker-compose.yaml
+docker-compose*.yaml
+
+# ── Secrets and local config ──────────────────────────────────────────────────
+# Defensive exclude — no secret file should ever be in build context
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+kubeconfig
+.kubeconfig
+secrets/

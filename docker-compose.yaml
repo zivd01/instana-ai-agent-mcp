@@ -1,0 +1,190 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# docker-compose.yaml
+#
+# Full two-server AIOps stack for LOCAL DEVELOPMENT only.
+# Runs both MCP servers together so BOB / any MCP host can reach both
+# without a Kubernetes cluster.
+#
+# Services
+# ────────
+#   instana-aiops    — TypeScript detection server (stdio-to-HTTP proxy)
+#   remediation-mcp  — Python remediation server (FastAPI SSE on :8080)
+#
+# Usage
+# ─────
+#   # Start the full stack
+#   docker compose up --build
+#
+#   # Start with live log streaming
+#   docker compose up --build --attach-dependencies
+#
+#   # Tear down and remove volumes
+#   docker compose down -v
+#
+# Prerequisites
+# ─────────────
+#   · Docker Engine 24+ with Compose V2 (docker compose, not docker-compose)
+#   · Copy .env.example to .env and fill in your values before starting
+#
+# Security note
+# ─────────────
+#   THIS FILE IS FOR LOCAL DEVELOPMENT ONLY.
+#   - Secrets are injected via .env (gitignored).
+#   - The instana-aiops container runs as root for simplicity in dev mode.
+#     In production, use the Kubernetes manifests which enforce UID 1001.
+#   - No ports are published for instana-aiops (stdio transport; accessed
+#     internally by the MCP host process).
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: instana-aiops-stack
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Shared network — both servers on the same bridge so BOB can reach both
+# ─────────────────────────────────────────────────────────────────────────────
+networks:
+  aiops-net:
+    driver: bridge
+    name: aiops-net
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Volumes — persistent log storage for post-incident analysis
+# ─────────────────────────────────────────────────────────────────────────────
+volumes:
+  remediation-logs:
+    name: remediation-logs
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Services
+# ─────────────────────────────────────────────────────────────────────────────
+services:
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # instana-aiops — TypeScript Detection Server
+  #
+  # This server uses stdio MCP transport, meaning the MCP host (BOB) spawns
+  # it as a child process rather than connecting over HTTP.  In Docker
+  # Compose we run it as a long-lived container so its logs are captured.
+  # BOB is configured to connect to it via its network alias.
+  #
+  # In production, this server runs as a node binary registered in mcp.json
+  # — no container needed.  This service is provided for local stack parity.
+  # ───────────────────────────────────────────────────────────────────────────
+  instana-aiops:
+    build:
+      context: ./instana-aiops-mcp
+      dockerfile: Dockerfile
+      # Build argument allows CI to inject a specific commit SHA as the tag
+      args:
+        BUILD_DATE: "${BUILD_DATE:-}"
+        GIT_SHA: "${GIT_SHA:-dev}"
+    image: instana-aiops-mcp:${TAG:-latest}
+    container_name: instana-aiops
+    restart: unless-stopped
+    networks:
+      - aiops-net
+    environment:
+      # Instana credentials — loaded from .env file (never hardcode here)
+      INSTANA_BASE_URL:  "${INSTANA_BASE_URL:-}"
+      INSTANA_API_TOKEN: "${INSTANA_API_TOKEN:-}"
+    # stdio MCP servers do not expose HTTP ports.
+    # BOB connects by spawning the process directly.
+    # No ports: declaration needed.
+    healthcheck:
+      # The stdio server has no HTTP endpoint; probe via process check
+      test: ["CMD", "node", "-e", "process.exit(0)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # remediation-mcp — Python Remediation Server
+  #
+  # Exposes the MCP SSE interface on port 8080.
+  # BOB / any MCP host connects to http://localhost:8080/sse.
+  # ───────────────────────────────────────────────────────────────────────────
+  remediation-mcp:
+    build:
+      context: ./remediation-mcp
+      dockerfile: Dockerfile
+      # .dockerignore in remediation-mcp/ ensures node_modules, .venv, and
+      # docs are never sent to the build daemon
+      args:
+        BUILD_DATE: "${BUILD_DATE:-}"
+        GIT_SHA: "${GIT_SHA:-dev}"
+    image: remediation-mcp:${TAG:-latest}
+    container_name: remediation-mcp
+    restart: unless-stopped
+    networks:
+      - aiops-net
+    ports:
+      # Published only on localhost for dev — never expose to 0.0.0.0 in prod
+      - "127.0.0.1:8080:8080"
+    environment:
+      # Server config
+      SERVER_HOST: "0.0.0.0"
+      SERVER_PORT: "8080"
+      LOG_LEVEL:   "${LOG_LEVEL:-INFO}"
+
+      # DRY_RUN=true prevents any real Kubernetes API calls.
+      # In local dev without a cluster this MUST be true.
+      DRY_RUN:     "${DRY_RUN:-true}"
+
+      # In-cluster config is false for local dev (no ServiceAccount token)
+      IN_CLUSTER_CONFIG: "false"
+
+      # Kubeconfig: mount your local config below and point here
+      KUBECONFIG: "/home/appuser/.kube/config"
+
+      # Auth — loaded from .env
+      REMEDIATION_API_KEY: "${REMEDIATION_API_KEY:-dev-local-insecure-key}"
+
+    volumes:
+      # Mount local kubeconfig for dev (read-only)
+      - type: bind
+        source: "${KUBECONFIG_PATH:-${HOME}/.kube/config}"
+        target: /home/appuser/.kube/config
+        read_only: true
+
+      # Persistent log volume
+      - type: volume
+        source: remediation-logs
+        target: /var/log/remediation-mcp
+
+    # ── Security: match production constraints as closely as possible ─────────
+    user: "1001:1001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import urllib.request, sys
+          try:
+            urllib.request.urlopen('http://localhost:8080/health', timeout=5)
+            sys.exit(0)
+          except Exception:
+            sys.exit(1)
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+    depends_on:
+      instana-aiops:
+        condition: service_healthy
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

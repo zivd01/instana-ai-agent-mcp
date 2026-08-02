@@ -1,0 +1,22 @@
+﻿# Node
+node_modules/
+npm-debug.log*
+
+# Build output (uncomment to exclude)
+# build/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+dist/
+
+# Environment
+.env
+*.env
+
+# OS
+.DS_Store
+Thumbs.db

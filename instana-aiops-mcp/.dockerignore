@@ -1,0 +1,70 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# instana-aiops-mcp/.dockerignore
+#
+# Prevents unnecessary content from entering the Docker build context.
+# Even though this is primarily a Node.js/TypeScript project deployed as an
+# MCP stdio server, a Dockerfile may be added for in-cluster sidecar use.
+#
+# Result: faster builds, smaller context transfer, no accidental secret leakage
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Node.js artefacts ─────────────────────────────────────────────────────────
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm
+.yarn
+
+# ── TypeScript build outputs already committed/copied separately ──────────────
+# Only copy src/ and package.json; let the Dockerfile run tsc inside the image
+# Uncomment the line below if you prefer to build outside and COPY build/ in
+# build/
+
+# ── Development artefacts ─────────────────────────────────────────────────────
+*.tsbuildinfo
+.eslintcache
+
+# ── Test and coverage ─────────────────────────────────────────────────────────
+coverage/
+.nyc_output/
+*.lcov
+
+# ── Editor and OS artefacts ───────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ── Git ───────────────────────────────────────────────────────────────────────
+.git/
+.gitignore
+.gitattributes
+
+# ── CI / CD ───────────────────────────────────────────────────────────────────
+.github/
+.circleci/
+Jenkinsfile
+
+# ── Documentation ─────────────────────────────────────────────────────────────
+README.md
+CHANGELOG.md
+LICENSE
+docs/
+
+# ── Runtime deployment configs ────────────────────────────────────────────────
+docker-compose.yaml
+docker-compose*.yaml
+.bob/
+
+# ── Local secrets and credentials ────────────────────────────────────────────
+.env
+*.pem
+*.key
+*.crt
+kubeconfig

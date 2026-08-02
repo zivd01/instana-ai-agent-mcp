@@ -1,0 +1,61 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# remediation-mcp/requirements.txt
+#
+# Pinned to the latest stable minor versions as of 2025-08.
+# Run `pip install -r requirements.txt` for local dev.
+# The Dockerfile copies this file and runs `pip install --no-cache-dir` against it.
+#
+# Security note: regenerate pins periodically with:
+#   pip-compile --generate-hashes requirements.in
+#
+# This file covers BOTH production and test dependencies so the Dockerfile
+# builder stage installs everything in one layer (test deps are tiny and their
+# presence does not affect the runtime image security surface).
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── MCP SDK ──────────────────────────────────────────────────────────────────
+# Model Context Protocol Python SDK — SSE transport + server primitives
+mcp>=1.0.0,<2.0.0
+
+# ── Web framework ─────────────────────────────────────────────────────────────
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.30.0,<1.0.0   # [standard] pulls in httptools + uvloop for perf
+starlette>=0.41.0,<1.0.0            # FastAPI dependency; pinned for SSE compatibility
+
+# ── Data validation ───────────────────────────────────────────────────────────
+pydantic>=2.8.0,<3.0.0              # FastAPI's request/response model layer
+
+# ── Kubernetes client ─────────────────────────────────────────────────────────
+# Official Python client for the Kubernetes API.
+# Supports both in-cluster ServiceAccount config and external kubeconfig.
+kubernetes>=30.1.0,<32.0.0
+
+# ── Async HTTP ────────────────────────────────────────────────────────────────
+# Used by the kubernetes client for async operations via run_in_executor.
+# httpx included for optional direct REST calls to the Kubernetes API.
+httpx>=0.27.0,<1.0.0
+
+# ── Observability ────────────────────────────────────────────────────────────
+# Structured logging (JSON output) — configure with LOG_FORMAT=json in prod.
+python-json-logger>=2.0.7,<3.0.0
+
+# ── Testing ───────────────────────────────────────────────────────────────────
+# pytest: test runner
+pytest>=8.3.0,<9.0.0
+
+# pytest-asyncio: run async test functions natively with asyncio
+# Use mode=auto in pyproject.toml or pytest.ini to avoid per-test decorators.
+pytest-asyncio>=0.24.0,<1.0.0
+
+# httpx: async HTTP client used by FastAPI TestClient for integration tests
+# (FastAPI's TestClient uses httpx under the hood in async mode)
+httpx>=0.27.0,<1.0.0               # already listed above — same pin
+
+# respx: mock library for httpx — used to stub Kubernetes API responses in tests
+respx>=0.21.0,<1.0.0
+
+# pytest-cov: coverage reporting
+pytest-cov>=5.0.0,<7.0.0
+
+# anyio: async test backend (required by pytest-asyncio with asyncio mode)
+anyio[trio]>=4.4.0,<5.0.0

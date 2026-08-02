@@ -1,0 +1,617 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# remediation-mcp/k8s-manifest.yaml  — v2 (Kubernetes-native only)
+#
+# Complete Kubernetes / OpenShift manifests for the Runaway AI Agent
+# Remediation MCP Server.
+#
+# CRITICAL: No Docker Compose. This file is the sole orchestration artefact.
+# Deploy on Kubernetes 1.25+ or OpenShift 4.12+ (K3s/OCP supported).
+#
+# Resources (in apply order):
+#   1.  Namespace                   — aiops-remediation, PSA restricted
+#   2.  ServiceAccount              — projected token volume, no legacy secret
+#   3.  ClusterRole                 — minimum-privilege, no delete/exec
+#   4.  ClusterRoleBinding
+#   5.  Secret                      — API key placeholder (replace with Vault)
+#   6.  ConfigMap                   — runtime tuning params (non-secret)
+#   7.  Deployment                  — non-root UID 1001, SCC-compliant
+#   8.  Service                     — ClusterIP :8080, internal only
+#   9.  NetworkPolicy               — allowlist ingress + egress
+#  10.  HorizontalPodAutoscaler     — CPU/memory-based, 1→3 replicas
+#  11.  PodDisruptionBudget         — minAvailable: 1
+#
+# FinOps note: CPU/memory sized for I/O-bound remediation workload.
+# Adjust requests/limits based on observed p95 utilisation in your cluster.
+#
+# Apply:
+#   kubectl apply -f k8s-manifest.yaml              # Kubernetes
+#   oc apply -f k8s-manifest.yaml                   # OpenShift
+#
+# Validate (dry-run):
+#   kubectl apply -f k8s-manifest.yaml --dry-run=server --validate=true
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ═══════════════════════════════════════════════════════════════════
+# 1. Namespace
+#    pod-security labels enforce the "restricted" PSA profile at the
+#    namespace level.  On OpenShift this pairs with the restricted-v2 SCC.
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aiops-remediation
+  labels:
+    app.kubernetes.io/managed-by: kubectl
+    app.kubernetes.io/part-of: instana-aiops
+    environment: production
+    # Pod Security Admission — enforces non-root, no privileged escalation,
+    # read-only root FS, and seccomp profile at namespace level.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+
+---
+# ═══════════════════════════════════════════════════════════════════
+# 2. ServiceAccount
+#    automountServiceAccountToken: true required for in-cluster config.
+#    A projected token volume (section 6) replaces legacy secret tokens.
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: remediation-mcp-sa
+  namespace: aiops-remediation
+  labels:
+    app: remediation-mcp
+    app.kubernetes.io/component: remediation
+  annotations:
+    # Prevent legacy auto-mounted secret tokens; use the projected volume below
+    kubernetes.io/enforce-mountable-secrets: "true"
+# Set to true so the projected token volume is usable by in-cluster config
+automountServiceAccountToken: false
+
+---
+# ═══════════════════════════════════════════════════════════════════
+# 3. ClusterRole
+#    Principle of Least Privilege — minimum verbs for each resource.
+#    No delete, no exec, no secrets read, no cluster-admin escalation.
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: remediation-mcp-role
+  labels:
+    app: remediation-mcp
+rules:
+  # Deployment: rolling restart (patch annotation), scale (patch), describe (get)
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/scale"]
+    verbs: ["get", "list", "patch", "update"]
+
+  # ReplicaSet read-only (resolve pod owners for describe_workload)
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list"]
+
+  # Pod log retrieval (get_pod_logs tool) — read-only; no exec
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list"]
+
+  # Node cordoning: patch spec.unschedulable only
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "patch"]
+
+  # ConfigMap patching: runtime rate-limit flag (apply_rate_limit tool)
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "patch", "update"]
+
+  # Events: read-only diagnostic context
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
+
+  # Namespaces: read-only for scoping
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list"]
+
+---
+# ═══════════════════════════════════════════════════════════════════
+# 4. ClusterRoleBinding
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: remediation-mcp-binding
+  labels:
+    app: remediation-mcp
+subjects:
+  - kind: ServiceAccount
+    name: remediation-mcp-sa
+    namespace: aiops-remediation
+roleRef:
+  kind: ClusterRole
+  name: remediation-mcp-role
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# ═══════════════════════════════════════════════════════════════════
+# 5. Secret — API Key
+#
+# IMPORTANT: Replace stringData with a reference to your external
+# secret manager BEFORE applying to production.
+#
+# Options:
+#  · HashiCorp Vault Agent Injector
+#  · IBM Secrets Manager CSI driver
+#  · External Secrets Operator (ESO)
+#  · OpenShift Secrets Store CSI Driver
+#
+# Generate a strong key (run locally):
+#   python -c "import secrets; print(secrets.token_hex(32))"
+#
+# Never commit a real key to source control.
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: v1
+kind: Secret
+metadata:
+  name: remediation-mcp-secrets
+  namespace: aiops-remediation
+  labels:
+    app: remediation-mcp
+  annotations:
+    # Stakater Reloader: triggers a rolling restart when this Secret is updated
+    reloader.stakater.com/auto: "true"
+    # Signal to auditing tools that this secret requires rotation
+    secret-rotation/required: "true"
+type: Opaque
+stringData:
+  # REPLACE before applying. Never commit a real value.
+  REMEDIATION_API_KEY: "REPLACE_WITH_STRONG_RANDOM_KEY"
+
+---
+# ═══════════════════════════════════════════════════════════════════
+# 6. ConfigMap — runtime tuning parameters (non-secret)
+#    The server reads these at startup via environment variables.
+#    Changing values here triggers a rolling restart via Reloader.
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: remediation-mcp-config
+  namespace: aiops-remediation
+  labels:
+    app: remediation-mcp
+  annotations:
+    reloader.stakater.com/auto: "true"
+data:
+  LOG_LEVEL: "INFO"
+  SERVER_PORT: "8080"
+  DRY_RUN: "false"
+  IN_CLUSTER_CONFIG: "true"
+
+---
+# ═══════════════════════════════════════════════════════════════════
+# 7. Deployment
+#    Security hardening:
+#      · runAsUser: 1001 — passes OpenShift restricted-v2 SCC
+#      · runAsNonRoot: true — enforced at admission time
+#      · readOnlyRootFilesystem: true — no runtime writes to image layer
+#      · allowPrivilegeEscalation: false — no setuid/setgid escalation
+#      · capabilities.drop: [ALL] — no Linux capabilities
+#      · seccompProfile: RuntimeDefault — reduces syscall surface
+#      · projected ServiceAccount token — short-lived, auto-rotated
+#    FinOps: CPU/memory sized for lightly-loaded I/O-bound process.
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: remediation-mcp
+  namespace: aiops-remediation
+  labels:
+    app: remediation-mcp
+    app.kubernetes.io/component: remediation
+    app.kubernetes.io/part-of: instana-aiops
+    app.kubernetes.io/version: "1.0.0"
+  annotations:
+    # Stakater Reloader — auto-rolling-restart when Secret or ConfigMap changes
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: remediation-mcp
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0   # Always keep at least 1 replica serving during update
+  template:
+    metadata:
+      labels:
+        app: remediation-mcp
+        app.kubernetes.io/version: "1.0.0"
+      annotations:
+        # Instana: exclude this pod from AI workload telemetry to prevent
+        # the remediation server triggering its own runaway detection.
+        instana.io/ignore: "true"
+    spec:
+      serviceAccountName: remediation-mcp-sa
+
+      # ── Pod-level security context ─────────────────────────────────────────
+      # These settings are evaluated by the OpenShift SCC admission controller.
+      # restricted-v2 SCC requires: runAsNonRoot, seccompProfile RuntimeDefault,
+      # and allowPrivilegeEscalation=false on every container.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        # RuntimeDefault seccomp profile reduces the permitted syscall set to
+        # the container runtime's default allowlist.
+        seccompProfile:
+          type: RuntimeDefault
+
+      # ── Init container — K8s API connectivity preflight ───────────────────
+      # Fails fast with a clear error if the ServiceAccount token cannot reach
+      # the cluster API server, rather than starting the server silently broken.
+      initContainers:
+        - name: api-connectivity-check
+          image: cgr.dev/chainguard/kubectl:latest   # distroless kubectl image
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "Checking Kubernetes API connectivity..."
+              kubectl auth can-i get pods \
+                --as=system:serviceaccount:aiops-remediation:remediation-mcp-sa \
+                -n aiops-remediation \
+                && echo "API connectivity OK" \
+                || { echo "FATAL: Cannot reach Kubernetes API"; exit 1; }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1001
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: kube-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+
+      containers:
+        - name: remediation-mcp
+          # ── Update this image reference before deploying ──────────────────
+          # Build: docker build -t your-registry.io/aiops/remediation-mcp:1.0.0 .
+          # Push:  docker push your-registry.io/aiops/remediation-mcp:1.0.0
+          image: your-registry.io/aiops/remediation-mcp:1.0.0
+          imagePullPolicy: Always   # Ensures latest digest is pulled on each restart
+
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+
+          # ── Environment: non-secret config from ConfigMap ─────────────────
+          envFrom:
+            - configMapRef:
+                name: remediation-mcp-config
+
+          # ── Environment: secret injected individually ─────────────────────
+          env:
+            - name: REMEDIATION_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: remediation-mcp-secrets
+                  key: REMEDIATION_API_KEY
+
+            # Downward API — pod identity for structured log correlation
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+
+          # ── FinOps Resource Envelope ──────────────────────────────────────
+          # The remediation server is I/O-bound (async HTTP to Kubernetes API).
+          # CPU: bursts briefly during tool dispatch; idle most of the time.
+          # Memory: ~100 MB baseline. 256 Mi limit covers response deserialisation.
+          #
+          # FinOps best practice: request == ~50% of expected p95; limit == ~2×.
+          # Monitor with: kubectl top pod -n aiops-remediation
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+
+          # ── Probes ────────────────────────────────────────────────────────
+          # startupProbe: allow 60s total for uvicorn to initialise
+          # livenessProbe: restart if /health stops responding
+          # readinessProbe: remove from Service endpoints until healthy
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12        # 12 × 5s = 60s startup budget
+            successThreshold: 1
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+            successThreshold: 1
+
+          # ── Container-level security context ─────────────────────────────
+          # Redundant with pod-level settings but required by OpenShift SCC
+          # admission — some SCC controllers only check the container level.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            runAsGroup: 1001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+
+          volumeMounts:
+            # /tmp: Python tempfile, k8s client temp files
+            - name: tmp
+              mountPath: /tmp
+            # Projected ServiceAccount token — short-lived, auto-rotated
+            - name: kube-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+
+      # ── Volumes ──────────────────────────────────────────────────────────
+      volumes:
+        # tmpfs — in-memory, no node disk I/O, cleared on pod termination
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+
+        # Projected ServiceAccount token — replaces legacy auto-mounted secret.
+        # Token is bound to this pod and expires after 1 hour (auto-renewed).
+        # This is required because automountServiceAccountToken: false is set
+        # on the ServiceAccount to disable the legacy insecure token path.
+        - name: kube-api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600   # 1-hour tokens, auto-rotated by kubelet
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+
+      # ── Scheduling ───────────────────────────────────────────────────────
+      # Prefer monitoring/infra node pools; avoid scheduling on AI workload nodes
+      # to prevent the remediation server being co-located with what it fixes.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 80
+              preference:
+                matchExpressions:
+                  - key: workload-type
+                    operator: In
+                    values: ["monitoring", "infra", "system"]
+        # Spread replicas across nodes — critical for a remediation service
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: remediation-mcp
+
+      tolerations:
+        - key: "node.kubernetes.io/memory-pressure"
+          operator: "Exists"
+          effect: "NoSchedule"
+
+      terminationGracePeriodSeconds: 30
+      dnsPolicy: ClusterFirst
+
+---
+# ═══════════════════════════════════════════════════════════════════
+# 8. Service — ClusterIP
+#    Internal-only. The AI Agent (BOB) reaches this server at:
+#    http://remediation-mcp.aiops-remediation.svc.cluster.local:8080
+#
+#    NEVER use NodePort or LoadBalancer for a remediation server.
+#    No public internet exposure is permissible.
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: v1
+kind: Service
+metadata:
+  name: remediation-mcp
+  namespace: aiops-remediation
+  labels:
+    app: remediation-mcp
+    app.kubernetes.io/component: remediation
+  annotations:
+    instana.io/service-name: "remediation-mcp"
+spec:
+  type: ClusterIP
+  selector:
+    app: remediation-mcp
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+  sessionAffinity: None
+
+---
+# ═══════════════════════════════════════════════════════════════════
+# 9. NetworkPolicy — explicit allow-list
+#    Default posture: deny all.  Only the minimum required flows permitted.
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: remediation-mcp-netpol
+  namespace: aiops-remediation
+  labels:
+    app: remediation-mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: remediation-mcp
+  policyTypes:
+    - Ingress
+    - Egress
+
+  ingress:
+    # Allow MCP SSE connections from the AI Agent's namespace only.
+    # Replace 'aiops-monitoring' with the namespace where BOB runs.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aiops-monitoring
+          podSelector:
+            matchLabels:
+              app: instana-aiops-mcp
+      ports:
+        - protocol: TCP
+          port: 8080
+
+    # Allow Kubernetes liveness/readiness probe from the kubelet (no pod selector)
+    - from: []
+      ports:
+        - protocol: TCP
+          port: 8080
+
+  egress:
+    # Kubernetes API server — required for all remediation operations
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+
+    # CoreDNS — required for service name resolution
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# ═══════════════════════════════════════════════════════════════════
+# 10. HorizontalPodAutoscaler
+#     Scale 1→3 under load (mass-remediation events).
+#     CPU 70% / memory 80% targets.
+#     Conservative scale-down: wait 5 min to avoid oscillation.
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: remediation-mcp-hpa
+  namespace: aiops-remediation
+  labels:
+    app: remediation-mcp
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: remediation-mcp
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+
+---
+# ═══════════════════════════════════════════════════════════════════
+# 11. PodDisruptionBudget
+#     minAvailable: 1 — ensures at least one replica survives during
+#     voluntary disruptions (node drains, cluster upgrades).
+#     Critical for a remediation service — it must be available during
+#     the cluster maintenance windows when node drains occur.
+# ═══════════════════════════════════════════════════════════════════
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: remediation-mcp-pdb
+  namespace: aiops-remediation
+  labels:
+    app: remediation-mcp
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: remediation-mcp
